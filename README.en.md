@@ -6,17 +6,23 @@
 
 We measured ContextRing 0.4.0 on an Apple M4 running macOS 26.1 in floating mode with real chat titles visible, skill detection off and cross-chat usage off. The figures cover the ContextRing process alone and exclude Codex.
 
-| Sample window | Average CPU (% of one core) | Resident memory (RSS) |
-| --- | ---: | ---: |
-| 5–29 seconds after launch | ~0.04% | 29–32 MiB |
-| 61 seconds starting about 4 minutes after launch | ~0.10% | 28.4–35.0 MiB |
+**Over 8 minutes 4 seconds, CPU usage averaged 0.32% of one core and the peak physical footprint was 33.2 MiB.** This single session includes startup and activity during use. It does not establish all-day performance.
+
+| From launch to measurement | Result |
+| --- | ---: |
+| Cumulative CPU time | 1.55 seconds |
+| Resident memory (RSS) at measurement | 31.4 MiB |
+| Physical footprint at measurement | 11.7 MiB |
+| Peak physical footprint since launch | 33.2 MiB |
 
 While following one chat, ContextRing reads new log entries incrementally. Switching to a long chat or aggregating multiple chats for the first time can briefly increase CPU and disk activity. Leave both optional features off if you only need the current chat. Switching to another app hides the floating panel and pauses usage refreshes. Menu bar mode keeps refreshing.
 
 <details>
 <summary>Measurement method and limits</summary>
 
-We sampled cumulative CPU time and RSS with macOS `ps` every 4 seconds in the first run and every 5 seconds in the second. Average CPU is the change in CPU time divided by elapsed time. The second run used 0.06 CPU seconds. Memory ranges reflect sampled values. Short runs can miss peaks and do not establish a resource ceiling, battery impact or responsiveness of other apps. Search for ContextRing in Activity Monitor to check your Mac.
+We used macOS `ps` to verify the same process's start time, cumulative CPU time and RSS. Average CPU over the full session was 1.55 ÷ 484 × 100% ≈ 0.32%. We read current and lifetime peak physical footprint using `proc_pid_rusage`. RSS and physical footprint use different accounting methods. The 33.2 MiB peak applies only to physical footprint.
+
+The earlier 0.04% and 0.10% CPU averages covered only seconds 5–29 and a 61-second window starting about four minutes after launch. The full average includes activity outside those windows. These results do not establish a resource ceiling, battery impact or responsiveness of other apps. Search for ContextRing in Activity Monitor to check your Mac.
 
 </details>
 
