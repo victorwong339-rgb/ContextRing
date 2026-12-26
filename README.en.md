@@ -2,6 +2,24 @@
 
 [中文](README.md) · An independent floating context meter for local Codex desktop conversations. Available in English and Simplified Chinese. No API key, telemetry or network calls in the app.
 
+## Performance and resource use
+
+We measured ContextRing 0.4.0 on an Apple M4 running macOS 26.1 in floating mode with real chat titles visible, skill detection off and cross-chat usage off. The figures cover the ContextRing process alone and exclude Codex.
+
+| Sample window | Average CPU (% of one core) | Resident memory (RSS) |
+| --- | ---: | ---: |
+| 5–29 seconds after launch | ~0.04% | 29–32 MiB |
+| 61 seconds starting about 4 minutes after launch | ~0.10% | 28.4–35.0 MiB |
+
+While following one chat, ContextRing reads new log entries incrementally. Switching to a long chat or aggregating multiple chats for the first time can briefly increase CPU and disk activity. Leave both optional features off if you only need the current chat. Switching to another app hides the floating panel and pauses usage refreshes. Menu bar mode keeps refreshing.
+
+<details>
+<summary>Measurement method and limits</summary>
+
+We sampled cumulative CPU time and RSS with macOS `ps` every 4 seconds in the first run and every 5 seconds in the second. Average CPU is the change in CPU time divided by elapsed time. The second run used 0.06 CPU seconds. Memory ranges reflect sampled values. Short runs can miss peaks and do not establish a resource ceiling, battery impact or responsiveness of other apps. Search for ContextRing in Activity Monitor to check your Mac.
+
+</details>
+
 ## Privacy & Data
 
 **Real Codex titles remain visible by default.** Right-click the ring or click the menu bar percentage → **Privacy & Data**. All three switches start off and persist independently.
