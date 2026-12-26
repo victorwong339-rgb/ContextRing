@@ -121,33 +121,8 @@ func catalog() {
   chats = result
 }
 var file = root.appendingPathComponent("unknown")
-func usage(_ url: URL) -> (Int, Int)? {
-  guard let f = try? FileHandle(forReadingFrom: url) else { return nil }
-  defer { try? f.close() }
-  var pos = (try? f.seekToEnd()) ?? 0
-  var rest = Data()
-  while pos > 0 {
-    let n = min(pos, 65536)
-    pos -= n
-    try? f.seek(toOffset: pos)
-    var data = f.readData(ofLength: Int(n))
-    data.append(rest)
-    let lines = data.split(separator: 10, omittingEmptySubsequences: false)
-    for line in lines.dropFirst(pos > 0 ? 1 : 0).reversed()
-    where line.prefix(220).range(of: Data("\"token_count\"".utf8)) != nil {
-      if let obj = try? JSONSerialization.jsonObject(with: line) as? Dict,
-        let p = obj["payload"] as? Dict, p["type"] as? String == "token_count",
-        let info = p["info"] as? Dict, let cap = info["model_context_window"] as? Int, cap > 0,
-        let last = info["last_token_usage"] as? Dict, let used = last["total_tokens"] as? Int
-      {
-        return (used, cap)
-      }
-    }
-    rest = Data((lines.first ?? Data()).prefix(16384))
-  }
-  return nil
-}
-let prefs = UserDefaults.standard
+let smoke = CommandLine.arguments.contains("--smoke")
+let prefs = smoke ? UserDefaults(suiteName: "ContextRing.Smoke")! : UserDefaults.standard
 func shortName(_ name: String) -> String {
   let font = NSFont.menuFont(ofSize: 0)
   func width(_ t: String) -> CGFloat { t.size(withAttributes: [.font: font]).width }
@@ -209,22 +184,12 @@ if CommandLine.arguments.contains("--check") {
       shortName(t).size(withAttributes: [.font: NSFont.menuFont(ofSize: 0)]).width <= 203)
   }
   print("layout OK")
-  let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-  try Data(
-    #"{"payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":42},"model_context_window":100}}}"#
-      .utf8
-  ).write(to: tmp)
-
-  let sample = usage(tmp)
-  precondition(sample?.0 == 42 && sample?.1 == 100)
-  try Data("invalid".utf8).write(to: tmp)
-  precondition(usage(tmp) == nil)
-  print("parser OK")
-  try fm.removeItem(at: tmp)
+  testActivity()
+  try testReader()
   exit(0)
 }
 let app = NSApplication.shared
-if let id = Bundle.main.bundleIdentifier,
+if !smoke, let id = Bundle.main.bundleIdentifier,
   NSRunningApplication.runningApplications(withBundleIdentifier: id).contains(where: {
     $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
   })
@@ -297,10 +262,122 @@ class Ring: NSView {
     place(box)
   }
 
+  let reader = Reader()
+  var activity = Activity()
+  var days = [Date: Int]()
+  var scanning = false
+  var loaded = false
+  var status: NSStatusItem?
+  var warning: Int { prefs.object(forKey: "warning") as? Int ?? 75 }
+  var danger: Int { prefs.object(forKey: "danger") as? Int ?? 90 }
+  var near: Bool { (activity.estimate ?? 999) <= 3 }
+  var ink: NSColor {
+    pct < 0
+      ? .secondaryLabelColor
+      : pct * 100 >= Double(danger)
+        ? .systemRed : pct * 100 >= Double(warning) || near ? .systemOrange : .systemMint
+  }
+  var forecast: String {
+    guard let n = activity.estimate else { return "轮数样本不足" }
+    if n == 0 { return "已达窗口上限" }
+    return n > 99 ? "预计超过 99 轮" : "预计约 \(n) 轮到上限"
+  }
+  func syncStatus() {
+    if prefs.bool(forKey: "menuOnly"), status == nil {
+      let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+      status = item
+      item.button?.target = self
+      item.button?.action = #selector(showMenu)
+    } else if !prefs.bool(forKey: "menuOnly"), let old = status {
+      NSStatusBar.system.removeStatusItem(old)
+      status = nil
+    }
+    status?.button?.title =
+      pct < 0
+      ? "◯ –"
+      : "\(pct*100>=Double(danger) ? "🔴" : pct*100>=Double(warning) || near ? "🟠" : "◉") \(Int(pct*100))%"
+    status?.button?.toolTip = toolTip
+  }
+  @objc func switchMode() {
+    prefs.set(status == nil, forKey: "menuOnly")
+    syncStatus()
+    if status != nil { meterPanel.orderOut(nil) }
+  }
+  @objc func showMenu() {
+    guard let b = status?.button else { return }
+    let menu = makeMenu()
+    menuOpen = true
+    defer { menuOpen = false }
+    menu.popUp(positioning: nil, at: NSPoint(x: 0, y: b.bounds.minY), in: b)
+  }
+  @objc func threshold(_ sender: NSMenuItem) {
+    prefs.set(abs(sender.tag), forKey: sender.tag < 0 ? "warning" : "danger")
+    size = -1
+    if !smoke { update() }
+  }
+  func details(_ menu: NSMenu) {
+    let title = menu.addItem(withTitle: shortName(label), action: nil, keyEquivalent: "")
+    title.toolTip = label
+    menu.addItem(withTitle: pct < 0 ? note : forecast, action: nil, keyEquivalent: "")
+    let history = NSMenu()
+    menu.addItem(
+      withTitle: "压缩记录 · \(activity.compactions.count) 次", action: nil, keyEquivalent: ""
+    ).submenu = history
+    if activity.compactions.isEmpty {
+      history.addItem(withTitle: "未检测到压缩记录", action: nil, keyEquivalent: "")
+    }
+    for date in activity.compactions.reversed() {
+      history.addItem(
+        withTitle: date.formatted(date: .numeric, time: .standard), action: nil, keyEquivalent: "")
+    }
+    let stats = NSMenu()
+    menu.addItem(withTitle: "用量统计 · 本地对话", action: nil, keyEquivalent: "").submenu = stats
+    func fill(_ data: [Date: Int]) {
+      stats.removeAllItems()
+      let (day, week) = totals(data, now: Date())
+      for s in ["今日  \(day.formatted()) tokens", "本周  \(week.formatted()) tokens", "周一起 · 含缓存输入"] {
+        stats.addItem(withTitle: s, action: nil, keyEquivalent: "")
+      }
+    }
+    if loaded {
+      fill(days)
+    } else {
+      stats.addItem(withTitle: "正在统计…", action: nil, keyEquivalent: "")
+    }
+    if !scanning {
+      scanning = true
+      reader.load(chats.map { $0.url }) { _, data in
+        self.scanning = false
+        self.days = data
+        self.loaded = true
+        fill(data)
+      }
+    }
+    let settings = NSMenu()
+    menu.addItem(withTitle: "预警阈值 · \(warning)% / \(danger)%", action: nil, keyEquivalent: "")
+      .submenu = settings
+    for low in [true, false] {
+      let options = NSMenu()
+      settings.addItem(withTitle: low ? "橙色 · 总结" : "红色 · 交接", action: nil, keyEquivalent: "")
+        .submenu = options
+      for n in stride(from: 5, through: 100, by: 5) where low ? n < danger : n > warning {
+        let opt = options.addItem(
+          withTitle: "\(n)%", action: #selector(threshold(_:)), keyEquivalent: "")
+        opt.tag = low ? -n : n
+        opt.target = self
+        opt.state = n == (low ? warning : danger) ? .on : .off
+      }
+    }
+    menu.addItem(
+      withTitle: status == nil ? "切换到菜单栏" : "恢复浮窗", action: #selector(switchMode), keyEquivalent: ""
+    ).target = self
+    menu.addItem(.separator())
+  }
   var pin: String?
   var nextLoad = Date.distantPast
   var lastID = ""
   func update() {
+    defer { syncStatus() }
     poll()
     let id = pin ?? route
     if !id.isEmpty && (lastID != id || Date() >= nextLoad) {
@@ -310,6 +387,7 @@ class Ring: NSView {
     }
     guard let c = chats.first(where: { $0.id == id }) else {
       if label == "等待本地对话" && size == -1 { return }
+      activity = Activity()
       pct = -1
       label = "等待本地对话"
       note = "右键按标题选择"
@@ -319,6 +397,7 @@ class Ring: NSView {
       return
     }
     if file != c.url || label != c.name {
+      activity = Activity()
       file = c.url
       label = c.name
       size = -1
@@ -326,21 +405,44 @@ class Ring: NSView {
     let s = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -2
     if size == s { return }
     size = s
-    if let (u, c) = usage(file) {
-      pct = Double(u) / Double(c)
-      note = String(
-        format: "余 %.1fk · %@", Double(max(0, c - u)) / 1000,
-        pct >= 0.9 ? "请交接" : pct >= 0.75 ? "先总结" : "充足")
-      toolTip = "最近记录  \(u) / \(c) tokens\n\(label)\n单击收起或展开 · 拖动定位 · 右键切换"
-    } else {
+    let target = file
+    if s < 0 {
+      activity = Activity()
       pct = -1
-      note = "等待用量记录"
+      note = "无法读取"
       toolTip = nil
+      needsDisplay = true
+      return
     }
-    needsDisplay = true
+    if !activity.fresh {
+      pct = -1
+      note = "正在读取…"
+      toolTip = nil
+      needsDisplay = true
+    }
+    reader.load([target]) { a, _ in
+      guard target == file, self.size == s else { return }
+      self.activity = a
+      if a.fresh {
+        self.pct = Double(a.used) / Double(a.capacity)
+        let msg =
+          self.pct * 100 >= Double(self.danger)
+          ? "请交接"
+          : self.near
+            ? "约 \(a.estimate ?? 0) 轮" : self.pct * 100 >= Double(self.warning) ? "先总结" : "充足"
+        self.note = String(format: "余 %.1fk · %@", Double(max(0, a.capacity - a.used)) / 1000, msg)
+        self.toolTip =
+          "\(self.label)\n\(a.used) / \(a.capacity) tokens\n\(self.forecast) · 压缩 \(a.compactions.count) 次"
+      } else {
+        self.pct = -1
+        self.note = "等待用量记录"
+        self.toolTip = nil
+      }
+      self.needsDisplay = true
+      self.syncStatus()
+    }
   }
   override func draw(_ dirtyRect: NSRect) {
-    let ink: NSColor = pct >= 0.9 ? .systemRed : pct >= 0.75 ? .systemOrange : .systemMint
     NSColor(white: 0.10, alpha: 0.96).setFill()
     NSBezierPath(roundedRect: bounds, xRadius: 17, yRadius: 17).fill()
     func arc(_ v: Double, _ color: NSColor) {
@@ -376,15 +478,20 @@ class Ring: NSView {
     title((pct < 0 ? "" : pin == nil ? "跟随 · " : "固定 · ") + note, 60, 11, 11, ink)
   }
   override func rightMouseDown(with event: NSEvent) {
-    catalog()
+    menuOpen = true
+    defer { menuOpen = false }
+    NSMenu.popUpContextMenu(makeMenu(), with: event, for: self)
+  }
+  func makeMenu() -> NSMenu {
+    if !smoke { catalog() }
     let menu = NSMenu()
+    details(menu)
     let auto = menu.addItem(
       withTitle: "自动跟随当前对话", action: #selector(selectLog(_:)), keyEquivalent: "")
     auto.target = self
     auto.state = pin == nil ? .on : .off
     menu.addItem(.separator())
-    menuOpen = true
-    defer { menuOpen = false }
+
     menu.addItem(withTitle: "固定查看 · 最近活动", action: nil, keyEquivalent: "")
     var group = menu
     var counts = [String: Int]()
@@ -418,7 +525,7 @@ class Ring: NSView {
     menu.addItem(.separator())
     menu.addItem(
       withTitle: "退出上下文环", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
-    NSMenu.popUpContextMenu(menu, with: event, for: self)
+    return menu
   }
   @objc func selectLog(_ item: NSMenuItem) {
     pin = item.representedObject as? String
@@ -434,9 +541,31 @@ meterPanel.level = .floating
 meterPanel.hidesOnDeactivate = false
 meterPanel.isMovableByWindowBackground = false
 meterPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+if smoke {
+  prefs.removePersistentDomain(forName: "ContextRing.Smoke")
+  let menu = ring.makeMenu()
+  precondition(menu.items.contains { $0.title == "切换到菜单栏" })
+  let opt = NSMenuItem()
+  opt.tag = -65
+  ring.threshold(opt)
+  precondition(ring.warning == 65 && ring.danger == 90)
+  ring.pct = 0.7
+  precondition(ring.ink == NSColor.systemOrange)
+  ring.switchMode()
+  precondition(ring.status?.button != nil)
+  ring.switchMode()
+  precondition(ring.status == nil)
+  prefs.removePersistentDomain(forName: "ContextRing.Smoke")
+  print("menu OK")
+  exit(0)
+}
 var nextBounds = Date.distantPast
 func refresh() {
   if ring.anchor != nil || ring.menuOpen { return }
+  if prefs.bool(forKey: "menuOnly") {
+    ring.update()
+    return
+  }
   if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.openai.codex" {
     if Date() >= nextBounds || !meterPanel.isVisible {
       let box = hostBounds()

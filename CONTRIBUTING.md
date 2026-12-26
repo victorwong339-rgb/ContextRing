@@ -1,10 +1,10 @@
 # Development
 
-Run `bash build.sh` on macOS with Apple Command Line Tools. No third-party packages are required. It creates build/ContextRing.app and runs --check with synthetic records only. Use `swift format --in-place Sources/main.swift` with Swift 6.2 before review.
+Run `bash build.sh` on macOS with Apple Command Line Tools. No third-party packages are required. It creates build/ContextRing.app and runs --check with synthetic records only. Use `swift format --in-place Sources/*.swift` with Swift 6.2 before review.
 
 ## Data flow
 
-Sources/main.swift discovers desktop logs and tracks append offsets. The last timestamped local route selects a chat unless pinned. A read-only SQLite query resolves its path. The session reader scans backward for a valid token_count. AppKit renders a nonactivating panel. Foreground refresh checks file sizes, with slower discovery and catalog refresh.
+Sources/main.swift discovers desktop logs and tracks append offsets. The last timestamped local route selects a chat unless pinned. A read-only SQLite query resolves its path. Activity.swift incrementally reads complete JSONL lines on a serial utility queue. It retains at most 32 KiB per line for parsing. Run `build/ContextRing.app/Contents/MacOS/ContextRing --smoke` from a logged-in Mac desktop to test menu creation, threshold changes and mode switching in a separate preferences domain. AppKit renders a nonactivating panel. Foreground refresh checks file sizes, with slower discovery and catalog refresh.
 
 ## Manual acceptance
 
