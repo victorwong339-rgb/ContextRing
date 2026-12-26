@@ -1,3 +1,8 @@
+# 0.3.1
+
+- Use a native progress ring in the menu bar and a translucent floating panel.
+- Show a separate estimate for the last three turns. Test both early forecasts and high usage with no imminent forecast.
+
 # 0.3.0
 
 - Switch between English and Simplified Chinese without restarting.

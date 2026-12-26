@@ -20,11 +20,11 @@ The app reads local routing events in ~/Library/Logs/com.openai.codex and the de
 
 Licensed under the [MIT License](LICENSE).
 
-## Version 0.3 menu guide
+## Version 0.3.1 menu guide
 
 Right-click the ring or click the menu bar percentage. Select **语言 / Language → English**, 简体中文 or System default. By default, Chinese is used for a Chinese system language and English otherwise. Your choice persists across launches. Chat titles are unchanged.
 
-- Hover or open the menu for a rough turn estimate. Remaining capacity is divided by the mean of up to five positive changes between completed turns, rounded up. At least two changes are needed. Only percentage thresholds change colors. At 55% with three estimated turns left, the default indicator stays green. Large tool responses can change this quickly.
+- Hover or open the menu for a rough turn estimate. Remaining capacity is divided by the mean of up to five positive changes between completed turns, rounded up. At least two changes are needed. Only percentage thresholds change colors. The menu bar uses a monochrome progress ring and the panel uses mint. At three estimated turns or fewer, a separate text hint appears. With default settings, 55% · ≈3 turns stays neutral and 80% turns orange regardless of the estimate. Large tool responses can change this quickly.
 - Compactions lists local timestamps of explicit compacted events for the selected log. A compaction or capacity change resets forecast samples.
 - Alerts sets persistent orange and red thresholds in five-point steps. Red must be higher.
 - Use menu bar replaces the panel with a persistent macOS menu bar percentage. Click it and choose Show floating ring to return.

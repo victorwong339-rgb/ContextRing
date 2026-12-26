@@ -319,8 +319,41 @@ class Ring: NSView {
     level < 0
       ? .secondaryLabelColor : level == 2 ? .systemRed : level == 1 ? .systemOrange : .systemMint
   }
+  var turnHint: String {
+    guard let n = activity.estimate, n <= 3 else { return "" }
+    if n == 0 { return tr("已满", "Full") }
+    return tr("≈\(n) 轮", n == 1 ? "≈1 turn" : "≈\(n) turns")
+  }
   var badge: String {
-    level < 0 ? "◯ –" : (level == 2 ? "🔴" : level == 1 ? "🟠" : "🟢") + " \(percent)%"
+    guard level >= 0 else { return "–" }
+    return "\(percent)%" + (turnHint.isEmpty ? "" : "  ·  " + turnHint)
+  }
+  var iconKey = ""
+  func progressIcon() -> NSImage {
+    let value = min(100, max(percent, 0))
+    let stage = level
+    let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+      let center = NSPoint(x: 9, y: 9)
+      let base: NSColor = stage == 2 ? .systemRed : stage == 1 ? .systemOrange : .black
+      func stroke(_ path: NSBezierPath, _ color: NSColor) {
+        path.lineWidth = 2.1
+        path.lineCapStyle = .round
+        color.setStroke()
+        path.stroke()
+      }
+      stroke(NSBezierPath(ovalIn: NSMakeRect(2, 2, 14, 14)), base.withAlphaComponent(0.23))
+      if value > 0 {
+        let arc = NSBezierPath()
+        arc.appendArc(
+          withCenter: center, radius: 7, startAngle: 90, endAngle: 90 - 3.6 * CGFloat(value),
+          clockwise: true)
+        stroke(arc, base)
+      }
+      return true
+    }
+    image.isTemplate = stage <= 0
+    image.accessibilityDescription = tr("上下文占用", "Context usage")
+    return image
   }
   var forecast: String {
     guard let n = activity.estimate else { return tr("轮数样本不足", "More turns needed") }
@@ -333,6 +366,9 @@ class Ring: NSView {
     if prefs.bool(forKey: "menuOnly"), status == nil {
       let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
       status = item
+      iconKey = ""
+      item.button?.imagePosition = .imageLeading
+      item.button?.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
       item.button?.target = self
       item.button?.action = #selector(showMenu)
     } else if !prefs.bool(forKey: "menuOnly"), let old = status {
@@ -340,6 +376,11 @@ class Ring: NSView {
       status = nil
     }
     guard let button = status?.button else { return }
+    let key = "\(level):\(percent)"
+    if iconKey != key {
+      button.image = progressIcon()
+      iconKey = key
+    }
     let newTitle = badge
     if button.title != newTitle { button.title = newTitle }
     if button.toolTip != toolTip { button.toolTip = toolTip }
@@ -505,12 +546,11 @@ class Ring: NSView {
       if a.fresh {
         self.pct = Double(a.used) / Double(a.capacity)
         let msg =
-          self.level == 2
-          ? tr("请交接", "Hand off")
-          : self.near
-            ? tr(
-              "约 \(a.estimate ?? 0) 轮", a.estimate == 1 ? "~1 turn" : "~\(a.estimate ?? 0) turns")
-            : self.level == 1 ? tr("先总结", "Recap") : tr("充足", "OK")
+          self.near
+          ? tr(
+            "约 \(a.estimate ?? 0) 轮", a.estimate == 1 ? "~1 turn" : "~\(a.estimate ?? 0) turns")
+          : self.level == 2
+            ? tr("请交接", "Hand off") : self.level == 1 ? tr("先总结", "Recap") : tr("充足", "OK")
         self.note = String(
           format: tr("余 %.1fk · %@", "%.1fk left · %@"), Double(max(0, a.capacity - a.used)) / 1000,
           msg)
@@ -529,19 +569,20 @@ class Ring: NSView {
     }
   }
   override func draw(_ dirtyRect: NSRect) {
-    NSColor(white: 0.10, alpha: 0.96).setFill()
-    NSBezierPath(roundedRect: bounds, xRadius: 17, yRadius: 17).fill()
+    let frame = bounds.insetBy(dx: 0.5, dy: 0.5)
+    NSColor.separatorColor.setStroke()
+    NSBezierPath(roundedRect: frame, xRadius: 16, yRadius: 16).stroke()
     func arc(_ v: Double, _ color: NSColor) {
       let path = NSBezierPath()
       path.appendArc(
         withCenter: NSPoint(x: 29, y: 28), radius: 20, startAngle: 90, endAngle: 90 - 360 * v,
         clockwise: true)
-      path.lineWidth = 3.5
+      path.lineWidth = 2.8
       path.lineCapStyle = .round
       color.setStroke()
       path.stroke()
     }
-    arc(1, .darkGray)
+    arc(1, NSColor.labelColor.withAlphaComponent(0.13))
     if pct > 0 { arc(min(1, pct), ink) }
     func title(_ str: String, _ x: CGFloat, _ y: CGFloat, _ font: CGFloat, _ color: NSColor) {
       let a: [NSAttributedString.Key: Any] = [
@@ -551,19 +592,22 @@ class Ring: NSView {
         at: NSPoint(x: x == 0 ? 29 - str.size(withAttributes: a).width / 2 : x, y: y),
         withAttributes: a)
     }
-    title(pct < 0 ? "–" : "\(percent)%", 0, 21, 11, .white)
+    let split = mini && !turnHint.isEmpty && pct >= 0
+    title(pct < 0 ? "–" : "\(percent)%", 0, split ? 26 : 21, 11, .labelColor)
+    if split { title(turnHint, 0, 17, 7.5, .secondaryLabelColor) }
     if mini { return }
     let style = NSMutableParagraphStyle()
     style.lineBreakMode = .byTruncatingTail
     label.draw(
       in: NSMakeRect(60, 26, 161, 20),
       withAttributes: [
-        .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.white,
+        .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+        .foregroundColor: NSColor.labelColor,
         .paragraphStyle: style,
       ])
     title(
       (pct < 0 ? "" : pin == nil ? tr("跟随 · ", "Auto · ") : tr("固定 · ", "Pin · ")) + note, 60, 11,
-      tr("zh", "en") == "en" ? 10 : 11, ink)
+      tr("zh", "en") == "en" ? 10 : 11, .secondaryLabelColor)
   }
   override func rightMouseDown(with event: NSEvent) {
     menuOpen = true
@@ -630,7 +674,18 @@ class Ring: NSView {
   }
 }
 let ring = Ring(frame: meterPanel.contentView!.bounds)
-meterPanel.contentView = ring
+let glass = NSVisualEffectView(frame: ring.bounds)
+glass.material = .hudWindow
+glass.blendingMode = .behindWindow
+glass.state = .active
+glass.wantsLayer = true
+glass.layer?.cornerRadius = 17
+glass.layer?.cornerCurve = .continuous
+glass.layer?.masksToBounds = true
+ring.autoresizingMask = [.width, .height]
+glass.addSubview(ring)
+meterPanel.contentView = glass
+meterPanel.hasShadow = true
 meterPanel.isOpaque = false
 meterPanel.backgroundColor = .clear
 meterPanel.level = .floating
@@ -654,11 +709,14 @@ if smoke {
   ring.pct = 0.55
   precondition(
     ring.near && ring.activity.estimate == 3 && ring.ink == NSColor.systemMint
-      && ring.badge == "🟢 55%")
+      && ring.badge == "55%  ·  ≈3 轮" && ring.progressIcon().isTemplate)
   for (fraction, level) in [(0.7499, 0), (0.75, 1), (0.8999, 1), (0.9, 2)] {
     ring.pct = fraction
-    precondition(ring.level == level)
+    precondition(ring.level == level && ring.progressIcon().isTemplate == (level == 0))
   }
+  ring.activity.growth = [1, 1]
+  ring.pct = 0.80
+  precondition(!ring.near && ring.level == 1 && ring.badge == "80%")
   print("55% and thresholds OK")
   let opt = NSMenuItem()
   opt.tag = -65
