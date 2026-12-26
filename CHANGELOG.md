@@ -1,3 +1,7 @@
+# 0.3.3
+
+- Offer a local compaction skill prompt under context pressure when a matching manifest is present. Copy only on selection and leave sending to the user.
+
 # 0.3.2
 
 - Draw the translucent rounded panel directly on a transparent window to remove bright corner wedges. Test all four corners in both sizes and appearances.

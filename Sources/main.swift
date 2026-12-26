@@ -328,9 +328,37 @@ class Ring: NSView {
     if n == 0 { return tr("已满", "Full") }
     return tr("≈\(n) 轮", n == 1 ? "≈1 turn" : "≈\(n) turns")
   }
+  var helpers = [String]()
+  var nextDiscovery = Date.distantPast
+  var suggest: Bool { level >= 0 && (near || level >= 1) && !helpers.isEmpty }
+  func discover() {
+    guard !smoke, level >= 0, near || level >= 1, Date() >= nextDiscovery else { return }
+    nextDiscovery = Date().addingTimeInterval(120)
+    DispatchQueue.global(qos: .utility).async {
+      let names = installedCompressionSkills()
+      DispatchQueue.main.async {
+        if self.helpers != names {
+          self.helpers = names
+          self.needsDisplay = true
+          self.syncStatus()
+        }
+      }
+    }
+  }
+  @objc func copySkill(_ item: NSMenuItem) {
+    guard let name = item.representedObject as? String, helpers.contains(name) else { return }
+    let prompt =
+      "$" + name + " "
+      + tr(
+        "请压缩当前对话，保留目标、重要决定、约束、文件位置和下一步。",
+        "Compact this conversation, preserving goals, decisions, constraints, file locations and next steps."
+      )
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(prompt, forType: .string)
+  }
   var badge: String {
     guard level >= 0 else { return "–" }
-    return "\(percent)%" + (turnHint.isEmpty ? "" : "  ·  " + turnHint)
+    return "\(percent)%" + (turnHint.isEmpty ? "" : "  ·  " + turnHint) + (suggest ? " ✦" : "")
   }
   var iconKey = ""
   func progressIcon() -> NSImage {
@@ -418,6 +446,21 @@ class Ring: NSView {
     let title = menu.addItem(withTitle: shortName(label), action: nil, keyEquivalent: "")
     title.toolTip = label
     menu.addItem(withTitle: pct < 0 ? note : forecast, action: nil, keyEquivalent: "")
+    if suggest {
+      let actions = NSMenu()
+      menu.addItem(
+        withTitle: tr("✦ 提前压缩 · 复制指令", "✦ Compact early · Copy prompt"), action: nil,
+        keyEquivalent: ""
+      ).submenu = actions
+      for name in helpers {
+        let item = actions.addItem(
+          withTitle: shortName("$" + name), action: #selector(copySkill(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = name
+        item.toolTip = tr(
+          "复制后，粘贴到目标对话并确认发送。", "Paste in the intended chat and review before sending.")
+      }
+    }
     let history = NSMenu()
     menu.addItem(
       withTitle: tr(
@@ -501,7 +544,10 @@ class Ring: NSView {
   var nextLoad = Date.distantPast
   var lastID = ""
   func update() {
-    defer { syncStatus() }
+    defer {
+      discover()
+      syncStatus()
+    }
     if pin == nil { poll() }
     let id = pin ?? route
     if !id.isEmpty && (lastID != id || Date() >= nextLoad) {
@@ -569,6 +615,7 @@ class Ring: NSView {
         self.toolTip = nil
       }
       self.needsDisplay = true
+      self.discover()
       self.syncStatus()
     }
   }
@@ -606,11 +653,12 @@ class Ring: NSView {
     let split = mini && !turnHint.isEmpty && pct >= 0
     title(pct < 0 ? "–" : "\(percent)%", 0, split ? 26 : 21, 11, .labelColor)
     if split { title(turnHint, 0, 17, 7.5, .secondaryLabelColor) }
+    if suggest { title("✦", mini ? 44 : 211, mini ? 36 : 30, 11, .labelColor) }
     if mini { return }
     let style = NSMutableParagraphStyle()
     style.lineBreakMode = .byTruncatingTail
     label.draw(
-      in: NSMakeRect(60, 26, 161, 20),
+      in: NSMakeRect(60, 26, suggest ? 146 : 161, 20),
       withAttributes: [
         .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
         .foregroundColor: NSColor.labelColor,
@@ -729,6 +777,17 @@ if smoke {
   precondition(
     ring.near && ring.activity.estimate == 3 && ring.ink == NSColor.systemMint
       && ring.badge == "55%  ·  ≈3 轮" && ring.progressIcon().isTemplate)
+  precondition(compressionName("---\nname: context-compact\n---") == "context-compact")
+  precondition(compressionName("---\nname: file-compress\n---") == nil)
+  precondition(compressionName("---\nname: context-compact;bad\n---") == nil)
+  ring.helpers = ["context-compact"]
+  precondition(
+    ring.suggest && ring.badge.hasSuffix("✦")
+      && ring.makeMenu().item(withTitle: "✦ 提前压缩 · 复制指令") != nil)
+  ring.activity.growth = []
+  precondition(!ring.suggest)
+  ring.helpers = []
+  print("skill hints OK")
   for (fraction, level) in [(0.7499, 0), (0.75, 1), (0.8999, 1), (0.9, 2)] {
     ring.pct = fraction
     precondition(ring.level == level && ring.progressIcon().isTemplate == (level == 0))

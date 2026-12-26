@@ -20,7 +20,7 @@ The app reads local routing events in ~/Library/Logs/com.openai.codex and the de
 
 Licensed under the [MIT License](LICENSE).
 
-## Version 0.3.2 menu guide
+## Version 0.3.3 menu guide
 
 Right-click the ring or click the menu bar percentage. Select **语言 / Language → English**, 简体中文 or System default. By default, Chinese is used for a Chinese system language and English otherwise. Your choice persists across launches. Chat titles are unchanged.
 
@@ -29,3 +29,9 @@ Right-click the ring or click the menu bar percentage. Select **语言 / Languag
 - Alerts sets persistent orange and red thresholds in five-point steps. Red must be higher.
 - Use menu bar replaces the panel with a persistent macOS menu bar percentage. Click it and choose Show floating ring to return.
 - Usage aggregates today and this week (local Monday start) on menu open. It adds per-file cumulative token deltas, including cached inputs, for unarchived local vscode sessions. The first sample and counter resets count in full. Forks, archived chats and truncated histories can skew totals. Statistics stay in memory.
+
+### Optional compaction hints
+
+At a warning threshold or with three or fewer turns estimated, ✦ appears if a local skill matches. Open the menu → Compact early · Copy prompt → choose a skill. Paste into the intended chat and review before sending. No automatic execution. Only this explicit action replaces the clipboard.
+
+While under pressure, the app checks name and description keywords in the first 4 KiB of direct child SKILL.md manifests under ~/.agents/skills and ~/.codex/skills at most once every two minutes. Matches are suggestions, not proof of availability. Standalone plugins and custom locations are unsupported.
