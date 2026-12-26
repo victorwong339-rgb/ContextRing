@@ -33,6 +33,13 @@ var buffers = [URL: Data]()
 var stamp = ""
 var candidates = [URL]()
 var scanAfter = Date.distantPast
+let routeMarker = Data("received browser sidebar owner sync ".utf8)
+// URL resource values may be cached across appends in the same run loop.
+func byteCount(_ url: URL) -> Int? {
+  var info = stat()
+  guard stat(url.path, &info) == 0 else { return nil }
+  return Int(info.st_size)
+}
 func poll() {
   // Discover rotated files periodically, then read only newly appended bytes.
   if Date() >= scanAfter {
@@ -42,7 +49,7 @@ func poll() {
     buffers = buffers.filter { candidates.contains($0.key) }
   }
   for u in candidates {
-    if let bytes = try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+    if let bytes = byteCount(u),
       UInt64(bytes) == offsets[u]
     {
       continue
@@ -58,15 +65,25 @@ func poll() {
     }
     guard end > offset else { continue }
     try? f.seek(toOffset: offset)
-    let block = f.readData(ofLength: 1_048_576)
+    let block = f.readData(ofLength: Int(min(end - offset, 1_048_576)))
     offset += UInt64(block.count)
     pending.append(block)
-    let lines = pending.split(separator: 10, omittingEmptySubsequences: false)
-    pending = Data((lines.last ?? Data()).suffix(32768))
+    // Skip unrelated log entries without allocating a slice for every line.
+    guard let newline = pending.lastIndex(of: 10) else {
+      buffers[u] = Data(pending.suffix(32768))
+      offsets[u] = offset
+      continue
+    }
+    buffers[u] = Data(pending[(newline + 1)...].suffix(32768))
     offsets[u] = offset
-    buffers[u] = pending
-    for line in lines.dropLast()
-    where line.prefix(180).range(of: Data("received browser sidebar owner sync ".utf8)) != nil {
+    var start = pending.startIndex
+    while start < newline,
+      let hit = pending.range(of: routeMarker, options: [], in: start..<(newline + 1))
+    {
+      let lower = pending[start..<hit.lowerBound].lastIndex(of: 10).map { $0 + 1 } ?? start
+      guard let upper = pending[hit.upperBound...].firstIndex(of: 10) else { break }
+      start = upper + 1
+      let line = pending[lower..<upper]
       let s = String(decoding: line, as: UTF8.self)
       guard let r = s.range(of: " ownerRoutePath="),
         let path = s[r.upperBound...].split(separator: " ").first
@@ -116,13 +133,22 @@ func catalog() {
     let url = URL(fileURLWithPath: field(1))
     guard url.path.hasPrefix(root.path + "/"), url.pathExtension == "jsonl" else { continue }
     let title = (names[id] ?? field(2)).components(separatedBy: .newlines).joined(separator: " ")
-    result.append(Chat(id: id, name: title.isEmpty ? "未命名对话" : title, url: url))
+    result.append(
+      Chat(id: id, name: title.isEmpty ? tr("未命名对话", "Untitled chat") : title, url: url))
   }
   chats = result
 }
 var file = root.appendingPathComponent("unknown")
 let smoke = CommandLine.arguments.contains("--smoke")
 let prefs = smoke ? UserDefaults(suiteName: "ContextRing.Smoke")! : UserDefaults.standard
+let systemEnglish = !(Locale.preferredLanguages.first ?? "en").hasPrefix("zh")
+func tr(_ zh: String, _ en: String) -> String {
+  switch prefs.string(forKey: "uiLanguage") {
+  case "zh": return zh
+  case "en": return en
+  default: return systemEnglish ? en : zh
+  }
+}
 func shortName(_ name: String) -> String {
   let font = NSFont.menuFont(ofSize: 0)
   func width(_ t: String) -> CGFloat { t.size(withAttributes: [.font: font]).width }
@@ -184,6 +210,22 @@ if CommandLine.arguments.contains("--check") {
       shortName(t).size(withAttributes: [.font: NSFont.menuFont(ofSize: 0)]).width <= 203)
   }
   print("layout OK")
+  let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let id = UUID().uuidString
+  let record =
+    "2026-01-01T00:00:00.000Z received browser sidebar owner sync ownerRoutePath=/local/" + id
+  try Data(("ignored\n" + record).utf8).write(to: tmp)
+  candidates = [tmp]
+  scanAfter = .distantFuture
+  poll()
+  precondition(route.isEmpty)
+  try Data(("ignored\n" + record + "\n").utf8).write(to: tmp)
+  poll()
+  precondition(
+    route == id,
+    "route=\(route) expected=\(id) offset=\(offsets[tmp] ?? 0) buffer=\(buffers[tmp]?.count ?? 0)")
+  try fm.removeItem(at: tmp)
+  print("route OK")
   testActivity()
   try testReader()
   exit(0)
@@ -203,8 +245,8 @@ class Ring: NSView {
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
   var size: Int = -1
   var pct: Double = 0
-  var note = "等待记录"
-  var label = "上下文"
+  var note = tr("等待记录", "Waiting for data")
+  var label = tr("上下文", "Context")
   var mini = prefs.bool(forKey: "mini")
   var anchor: NSPoint? = nil
   var origin = NSPoint.zero
@@ -271,16 +313,21 @@ class Ring: NSView {
   var warning: Int { prefs.object(forKey: "warning") as? Int ?? 75 }
   var danger: Int { prefs.object(forKey: "danger") as? Int ?? 90 }
   var near: Bool { (activity.estimate ?? 999) <= 3 }
+  var percent: Int { pct < 0 ? -1 : Int((pct * 100).nextUp) }
+  var level: Int { percent < 0 ? -1 : percent >= danger ? 2 : percent >= warning ? 1 : 0 }
   var ink: NSColor {
-    pct < 0
-      ? .secondaryLabelColor
-      : pct * 100 >= Double(danger)
-        ? .systemRed : pct * 100 >= Double(warning) || near ? .systemOrange : .systemMint
+    level < 0
+      ? .secondaryLabelColor : level == 2 ? .systemRed : level == 1 ? .systemOrange : .systemMint
+  }
+  var badge: String {
+    level < 0 ? "◯ –" : (level == 2 ? "🔴" : level == 1 ? "🟠" : "🟢") + " \(percent)%"
   }
   var forecast: String {
-    guard let n = activity.estimate else { return "轮数样本不足" }
-    if n == 0 { return "已达窗口上限" }
-    return n > 99 ? "预计超过 99 轮" : "预计约 \(n) 轮到上限"
+    guard let n = activity.estimate else { return tr("轮数样本不足", "More turns needed") }
+    if n == 0 { return tr("已达窗口上限", "Context limit reached") }
+    return n > 99
+      ? tr("预计超过 99 轮", "Over 99 turns left")
+      : tr("预计约 \(n) 轮到上限", n == 1 ? "About 1 turn left" : "About \(n) turns left")
   }
   func syncStatus() {
     if prefs.bool(forKey: "menuOnly"), status == nil {
@@ -292,11 +339,10 @@ class Ring: NSView {
       NSStatusBar.system.removeStatusItem(old)
       status = nil
     }
-    status?.button?.title =
-      pct < 0
-      ? "◯ –"
-      : "\(pct*100>=Double(danger) ? "🔴" : pct*100>=Double(warning) || near ? "🟠" : "◉") \(Int(pct*100))%"
-    status?.button?.toolTip = toolTip
+    guard let button = status?.button else { return }
+    let newTitle = badge
+    if button.title != newTitle { button.title = newTitle }
+    if button.toolTip != toolTip { button.toolTip = toolTip }
   }
   @objc func switchMode() {
     prefs.set(status == nil, forKey: "menuOnly")
@@ -315,34 +361,51 @@ class Ring: NSView {
     size = -1
     if !smoke { update() }
   }
+  @objc func language(_ sender: NSMenuItem) {
+    prefs.set(sender.representedObject as? String, forKey: "uiLanguage")
+    nextLoad = .distantPast
+    size = -1
+    label = ""
+    if !smoke { update() }
+  }
   func details(_ menu: NSMenu) {
+
     let title = menu.addItem(withTitle: shortName(label), action: nil, keyEquivalent: "")
     title.toolTip = label
     menu.addItem(withTitle: pct < 0 ? note : forecast, action: nil, keyEquivalent: "")
     let history = NSMenu()
     menu.addItem(
-      withTitle: "压缩记录 · \(activity.compactions.count) 次", action: nil, keyEquivalent: ""
+      withTitle: tr(
+        "压缩记录 · \(activity.compactions.count) 次", "Compactions · \(activity.compactions.count)"),
+      action: nil, keyEquivalent: ""
     ).submenu = history
     if activity.compactions.isEmpty {
-      history.addItem(withTitle: "未检测到压缩记录", action: nil, keyEquivalent: "")
+      history.addItem(
+        withTitle: tr("未检测到压缩记录", "No compactions recorded"), action: nil, keyEquivalent: "")
     }
     for date in activity.compactions.reversed() {
       history.addItem(
         withTitle: date.formatted(date: .numeric, time: .standard), action: nil, keyEquivalent: "")
     }
     let stats = NSMenu()
-    menu.addItem(withTitle: "用量统计 · 本地对话", action: nil, keyEquivalent: "").submenu = stats
+    menu.addItem(
+      withTitle: tr("用量统计 · 本地对话", "Usage · Local chats"), action: nil, keyEquivalent: ""
+    ).submenu = stats
     func fill(_ data: [Date: Int]) {
       stats.removeAllItems()
       let (day, week) = totals(data, now: Date())
-      for s in ["今日  \(day.formatted()) tokens", "本周  \(week.formatted()) tokens", "周一起 · 含缓存输入"] {
+      for s in [
+        tr("今日  \(day.formatted()) tokens", "Today  \(day.formatted()) tokens"),
+        tr("本周  \(week.formatted()) tokens", "This week  \(week.formatted()) tokens"),
+        tr("周一起 · 含缓存输入", "From Monday · Includes cached input"),
+      ] {
         stats.addItem(withTitle: s, action: nil, keyEquivalent: "")
       }
     }
     if loaded {
       fill(days)
     } else {
-      stats.addItem(withTitle: "正在统计…", action: nil, keyEquivalent: "")
+      stats.addItem(withTitle: tr("正在统计…", "Calculating…"), action: nil, keyEquivalent: "")
     }
     if !scanning {
       scanning = true
@@ -354,12 +417,18 @@ class Ring: NSView {
       }
     }
     let settings = NSMenu()
-    menu.addItem(withTitle: "预警阈值 · \(warning)% / \(danger)%", action: nil, keyEquivalent: "")
-      .submenu = settings
+    menu.addItem(
+      withTitle: tr("预警阈值 · \(warning)% / \(danger)%", "Alerts · \(warning)% / \(danger)%"),
+      action: nil, keyEquivalent: ""
+    )
+    .submenu = settings
     for low in [true, false] {
       let options = NSMenu()
-      settings.addItem(withTitle: low ? "橙色 · 总结" : "红色 · 交接", action: nil, keyEquivalent: "")
-        .submenu = options
+      settings.addItem(
+        withTitle: low ? tr("橙色 · 总结", "Orange · Summarize") : tr("红色 · 交接", "Red · Hand off"),
+        action: nil, keyEquivalent: ""
+      )
+      .submenu = options
       for n in stride(from: 5, through: 100, by: 5) where low ? n < danger : n > warning {
         let opt = options.addItem(
           withTitle: "\(n)%", action: #selector(threshold(_:)), keyEquivalent: "")
@@ -369,8 +438,18 @@ class Ring: NSView {
       }
     }
     menu.addItem(
-      withTitle: status == nil ? "切换到菜单栏" : "恢复浮窗", action: #selector(switchMode), keyEquivalent: ""
+      withTitle: status == nil ? tr("切换到菜单栏", "Use menu bar") : tr("恢复浮窗", "Show floating ring"),
+      action: #selector(switchMode), keyEquivalent: ""
     ).target = self
+    let langs = NSMenu()
+    menu.addItem(withTitle: "语言 / Language", action: nil, keyEquivalent: "").submenu = langs
+    for (code, name) in [("auto", tr("跟随系统", "System default")), ("zh", "简体中文"), ("en", "English")]
+    {
+      let item = langs.addItem(withTitle: name, action: #selector(language(_:)), keyEquivalent: "")
+      item.target = self
+      item.representedObject = code
+      item.state = (prefs.string(forKey: "uiLanguage") ?? "auto") == code ? .on : .off
+    }
     menu.addItem(.separator())
   }
   var pin: String?
@@ -378,7 +457,7 @@ class Ring: NSView {
   var lastID = ""
   func update() {
     defer { syncStatus() }
-    poll()
+    if pin == nil { poll() }
     let id = pin ?? route
     if !id.isEmpty && (lastID != id || Date() >= nextLoad) {
       catalog()
@@ -386,11 +465,11 @@ class Ring: NSView {
       nextLoad = Date().addingTimeInterval(chats.contains(where: { $0.id == id }) ? 30 : 4)
     }
     guard let c = chats.first(where: { $0.id == id }) else {
-      if label == "等待本地对话" && size == -1 { return }
+      if label == tr("等待本地对话", "Waiting for a local chat") && size == -1 { return }
       activity = Activity()
       pct = -1
-      label = "等待本地对话"
-      note = "右键按标题选择"
+      label = tr("等待本地对话", "Waiting for a local chat")
+      note = tr("右键按标题选择", "Right-click to select a chat")
       size = -1
       toolTip = nil
       needsDisplay = true
@@ -402,21 +481,21 @@ class Ring: NSView {
       label = c.name
       size = -1
     }
-    let s = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -2
+    let s = byteCount(file) ?? -2
     if size == s { return }
     size = s
     let target = file
     if s < 0 {
       activity = Activity()
       pct = -1
-      note = "无法读取"
+      note = tr("无法读取", "Cannot read log")
       toolTip = nil
       needsDisplay = true
       return
     }
     if !activity.fresh {
       pct = -1
-      note = "正在读取…"
+      note = tr("正在读取…", "Reading…")
       toolTip = nil
       needsDisplay = true
     }
@@ -426,16 +505,23 @@ class Ring: NSView {
       if a.fresh {
         self.pct = Double(a.used) / Double(a.capacity)
         let msg =
-          self.pct * 100 >= Double(self.danger)
-          ? "请交接"
+          self.level == 2
+          ? tr("请交接", "Hand off")
           : self.near
-            ? "约 \(a.estimate ?? 0) 轮" : self.pct * 100 >= Double(self.warning) ? "先总结" : "充足"
-        self.note = String(format: "余 %.1fk · %@", Double(max(0, a.capacity - a.used)) / 1000, msg)
+            ? tr(
+              "约 \(a.estimate ?? 0) 轮", a.estimate == 1 ? "~1 turn" : "~\(a.estimate ?? 0) turns")
+            : self.level == 1 ? tr("先总结", "Recap") : tr("充足", "OK")
+        self.note = String(
+          format: tr("余 %.1fk · %@", "%.1fk left · %@"), Double(max(0, a.capacity - a.used)) / 1000,
+          msg)
         self.toolTip =
-          "\(self.label)\n\(a.used) / \(a.capacity) tokens\n\(self.forecast) · 压缩 \(a.compactions.count) 次"
+          tr(
+            "\(self.label)\n\(a.used) / \(a.capacity) tokens\n\(self.forecast) · 压缩 \(a.compactions.count) 次",
+            "\(self.label)\n\(a.used) / \(a.capacity) tokens\n\(self.forecast) · Compactions: \(a.compactions.count)"
+          )
       } else {
         self.pct = -1
-        self.note = "等待用量记录"
+        self.note = tr("等待用量记录", "Waiting for token data")
         self.toolTip = nil
       }
       self.needsDisplay = true
@@ -465,7 +551,7 @@ class Ring: NSView {
         at: NSPoint(x: x == 0 ? 29 - str.size(withAttributes: a).width / 2 : x, y: y),
         withAttributes: a)
     }
-    title(pct < 0 ? "–" : "\(Int(pct*100))%", 0, 21, 11, .white)
+    title(pct < 0 ? "–" : "\(percent)%", 0, 21, 11, .white)
     if mini { return }
     let style = NSMutableParagraphStyle()
     style.lineBreakMode = .byTruncatingTail
@@ -475,7 +561,9 @@ class Ring: NSView {
         .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.white,
         .paragraphStyle: style,
       ])
-    title((pct < 0 ? "" : pin == nil ? "跟随 · " : "固定 · ") + note, 60, 11, 11, ink)
+    title(
+      (pct < 0 ? "" : pin == nil ? tr("跟随 · ", "Auto · ") : tr("固定 · ", "Pin · ")) + note, 60, 11,
+      tr("zh", "en") == "en" ? 10 : 11, ink)
   }
   override func rightMouseDown(with event: NSEvent) {
     menuOpen = true
@@ -487,19 +575,22 @@ class Ring: NSView {
     let menu = NSMenu()
     details(menu)
     let auto = menu.addItem(
-      withTitle: "自动跟随当前对话", action: #selector(selectLog(_:)), keyEquivalent: "")
+      withTitle: tr("自动跟随当前对话", "Follow active chat"), action: #selector(selectLog(_:)),
+      keyEquivalent: "")
     auto.target = self
     auto.state = pin == nil ? .on : .off
     menu.addItem(.separator())
 
-    menu.addItem(withTitle: "固定查看 · 最近活动", action: nil, keyEquivalent: "")
+    menu.addItem(withTitle: tr("固定查看 · 最近活动", "Pin a recent chat"), action: nil, keyEquivalent: "")
     var group = menu
     var counts = [String: Int]()
     for (i, c) in chats.enumerated() {
       if i == 8 || (i > 8 && (i - 8) % 12 == 0) {
         let start = i + 1
         let end = min(i + 12, chats.count)
-        let entry = menu.addItem(withTitle: "更多对话  \(start)–\(end)", action: nil, keyEquivalent: "")
+        let entry = menu.addItem(
+          withTitle: tr("更多对话  \(start)–\(end)", "More chats  \(start)–\(end)"), action: nil,
+          keyEquivalent: "")
         group = NSMenu()
         entry.submenu = group
       }
@@ -518,13 +609,18 @@ class Ring: NSView {
     }
     menu.addItem(.separator())
     menu.addItem(
-      withTitle: mini ? "展开标题与余量" : "仅显示圆环", action: #selector(toggleMini), keyEquivalent: ""
+      withTitle: mini ? tr("展开标题与余量", "Show details") : tr("仅显示圆环", "Ring only"),
+      action: #selector(toggleMini), keyEquivalent: ""
     ).target = self
-    menu.addItem(withTitle: "恢复右侧默认位置", action: #selector(resetPosition), keyEquivalent: "")
-      .target = self
+    menu.addItem(
+      withTitle: tr("恢复右侧默认位置", "Reset position"), action: #selector(resetPosition),
+      keyEquivalent: ""
+    )
+    .target = self
     menu.addItem(.separator())
     menu.addItem(
-      withTitle: "退出上下文环", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+      withTitle: tr("退出上下文环", "Quit ContextRing"), action: #selector(NSApplication.terminate(_:)),
+      keyEquivalent: "")
     return menu
   }
   @objc func selectLog(_ item: NSMenuItem) {
@@ -544,7 +640,26 @@ meterPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 if smoke {
   prefs.removePersistentDomain(forName: "ContextRing.Smoke")
   let menu = ring.makeMenu()
-  precondition(menu.items.contains { $0.title == "切换到菜单栏" })
+  precondition(menu.items.contains { $0.title == tr("切换到菜单栏", "Use menu bar") })
+  let langs = menu.item(withTitle: "语言 / Language")!.submenu!
+  for (index, expected) in [(2, "Use menu bar"), (1, "切换到菜单栏")] {
+    ring.language(langs.items[index])
+    precondition(ring.makeMenu().item(withTitle: expected) != nil)
+  }
+  print("language OK")
+  ring.activity.capacity = 100
+  ring.activity.used = 55
+  ring.activity.fresh = true
+  ring.activity.growth = [15, 15]
+  ring.pct = 0.55
+  precondition(
+    ring.near && ring.activity.estimate == 3 && ring.ink == NSColor.systemMint
+      && ring.badge == "🟢 55%")
+  for (fraction, level) in [(0.7499, 0), (0.75, 1), (0.8999, 1), (0.9, 2)] {
+    ring.pct = fraction
+    precondition(ring.level == level)
+  }
+  print("55% and thresholds OK")
   let opt = NSMenuItem()
   opt.tag = -65
   ring.threshold(opt)
@@ -570,7 +685,7 @@ func refresh() {
     if Date() >= nextBounds || !meterPanel.isVisible {
       let box = hostBounds()
       if box != ring.box { ring.place(box) }
-      nextBounds = Date().addingTimeInterval(1.2)
+      nextBounds = Date().addingTimeInterval(NSEvent.pressedMouseButtons != 0 ? 0.5 : 2.5)
     }
     ring.update()
     if !meterPanel.isVisible { meterPanel.orderFrontRegardless() }
@@ -579,6 +694,8 @@ func refresh() {
   }
 }
 refresh()
-let timer = Timer.scheduledTimer(withTimeInterval: 0.65, repeats: true) { _ in refresh() }
+let timer = Timer.scheduledTimer(withTimeInterval: 0.65, repeats: true) { _ in
+  autoreleasepool { refresh() }
+}
 timer.tolerance = 0.12
 app.run()

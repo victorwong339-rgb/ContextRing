@@ -1,3 +1,11 @@
+# 0.3.0
+
+- Switch between English and Simplified Chinese without restarting.
+- Both indicators use percentage thresholds only. Turn estimates remain visible as text.
+- Skip unrelated desktop log lines and avoid stale size checks when a record spans writes.
+- Add tests for partial route events, language switching and the 55% / three-turn case.
+- Adopt the MIT license.
+
 # 0.2.0 · Private preview
 
 - Estimate turns remaining and warn early at three turns or fewer.
