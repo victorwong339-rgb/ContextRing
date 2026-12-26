@@ -22,13 +22,13 @@ func installedCompressionSkills() -> [String] {
   var found = Set<String>()
   for path in [".agents/skills", ".codex/skills"] {
     let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(path)
+    guard localInput(folder, directory: true) != nil else { continue }
     let entries =
       (try? FileManager.default.contentsOfDirectory(
         at: folder, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
     for dir in entries {
       let url = dir.appendingPathComponent("SKILL.md")
-      guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
-        let f = try? FileHandle(forReadingFrom: url)
+      guard let f = localInput(url)
       else { continue }
       defer { try? f.close() }
       if let data = try? f.read(upToCount: 4096),

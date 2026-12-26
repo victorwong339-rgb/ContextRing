@@ -15,3 +15,9 @@ Sources/main.swift discovers desktop logs and tracks append offsets. The last ti
 5. For performance comparisons use matched workloads and elapsed times. Compare process CPU time deltas and resident memory after warm-up.
 
 Report OS, client version, expected behavior and anonymized reproduction steps. Do not attach live session files, IDs, logs, database dumps, credentials or identifiable screenshots. Use private channels for sensitive reports.
+
+## Review
+
+Open a pull request against main. Review changes to file access, clipboard behavior, dependencies, network calls and scripts explicitly. New reviewable pushes invalidate prior approvals. Resolve review discussions before merging. Report sensitive problems via [SECURITY.md](SECURITY.md).
+
+Verify real titles on a fresh launch. Toggle privacy mode and check the panel, menus and tooltips, then restore titles. Confirm that skill detection and totals start off and can be toggled independently.

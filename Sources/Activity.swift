@@ -1,6 +1,7 @@
 import Foundation
 
 struct Activity {
+  var aggregate = true
   var offset: UInt64 = 0
   var lastTotal = 0, used = 0, capacity = 0
   var previous: Int?
@@ -40,7 +41,9 @@ struct Activity {
       let o = try? JSONSerialization.jsonObject(with: data) as? Dict,
       let payload = o["payload"] as? Dict, let info = payload["info"] as? Dict
     else { return }
-    if let total = (info["total_token_usage"] as? Dict)?["total_tokens"] as? Int, total >= 0 {
+    if aggregate, let total = (info["total_token_usage"] as? Dict)?["total_tokens"] as? Int,
+      total >= 0
+    {
       let delta = total >= lastTotal ? total - lastTotal : total
       days[Calendar.current.startOfDay(for: date), default: 0] += delta
       lastTotal = total
@@ -57,16 +60,17 @@ struct Activity {
     fresh = true
     sampled = true
   }
-  mutating func read(_ url: URL, clock: ISO8601DateFormatter) {
-    guard let f = try? FileHandle(forReadingFrom: url) else { return }
+  mutating func read(_ url: URL, clock: ISO8601DateFormatter, stop: () -> Bool = { false }) {
+    guard let f = localInput(url) else { return }
     defer { try? f.close() }
     guard let end = try? f.seekToEnd() else { return }
-    if end < offset { self = Activity() }
+    if end < offset { self = Activity(aggregate: aggregate) }
     guard end > offset else { return }
     try? f.seek(toOffset: offset)
     var cursor = offset
     var line = Data()
     while cursor < end {
+      if stop() { return }
       let block = f.readData(ofLength: Int(min(262144, end - cursor)))
       if block.isEmpty { break }
       var i = block.startIndex
@@ -98,6 +102,10 @@ func totals(_ days: [Date: Int], now: Date) -> (Int, Int) {
   return (days[today] ?? 0, days.filter { $0.key >= monday && $0.key <= today }.values.reduce(0, +))
 }
 final class Reader {
+  private let totalsOnly: Bool
+  private let cancelled = Progress(totalUnitCount: 1)
+  init(totalsOnly: Bool = false) { self.totalsOnly = totalsOnly }
+  func cancel() { cancelled.cancel() }
   private let queue = DispatchQueue(label: "ContextRing.reader", qos: .utility)
   private var cache = [URL: Activity]()
   private let clock: ISO8601DateFormatter = {
@@ -108,9 +116,11 @@ final class Reader {
   func load(_ urls: [URL], done: @escaping (Activity, [Date: Int]) -> Void) {
     queue.async {
       var days = [Date: Int]()
+      if !self.totalsOnly, let url = urls.first { self.cache = self.cache.filter { $0.key == url } }
       for url in urls {
-        var a = self.cache[url] ?? Activity()
-        a.read(url, clock: self.clock)
+        if self.cancelled.isCancelled { return }
+        var a = self.cache[url] ?? Activity(aggregate: self.totalsOnly)
+        a.read(url, clock: self.clock, stop: { self.cancelled.isCancelled })
         self.cache[url] = a
         for (day, n) in a.days { days[day, default: 0] += n }
       }
@@ -145,7 +155,7 @@ func testActivity() {
 }
 
 func testReader() throws {
-  let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let tmp = testTemp.appendingPathComponent(UUID().uuidString)
   defer { try? FileManager.default.removeItem(at: tmp) }
   let clock = ISO8601DateFormatter()
   clock.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

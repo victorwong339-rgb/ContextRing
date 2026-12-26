@@ -7,6 +7,7 @@ let home = FileManager.default.homeDirectoryForCurrentUser
 let logs = home.appendingPathComponent("Library/Logs/com.openai.codex")
 let fm = FileManager.default
 func latest(_ dir: URL, _ depth: Int) -> [URL] {
+  guard localInput(dir, directory: true) != nil else { return [] }
   let files =
     (try? fm.contentsOfDirectory(
       at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: .skipsHiddenFiles
@@ -37,7 +38,9 @@ let routeMarker = Data("received browser sidebar owner sync ".utf8)
 // URL resource values may be cached across appends in the same run loop.
 func byteCount(_ url: URL) -> Int? {
   var info = stat()
-  guard stat(url.path, &info) == 0 else { return nil }
+  guard fstatat(AT_FDCWD, url.path, &info, AT_SYMLINK_NOFOLLOW_ANY) == 0, info.st_uid == getuid(),
+    info.st_mode & S_IFMT == S_IFREG
+  else { return nil }
   return Int(info.st_size)
 }
 func poll() {
@@ -56,7 +59,7 @@ func poll() {
     }
     var offset = offsets[u] ?? 0
     var pending = buffers[u] ?? Data()
-    guard let f = try? FileHandle(forReadingFrom: u) else { continue }
+    guard let f = localInput(u) else { continue }
     defer { try? f.close() }
     let end = (try? f.seekToEnd()) ?? 0
     if end < offset {
@@ -99,7 +102,17 @@ func poll() {
 }
 struct Chat { let id: String, name: String, url: URL }
 var chats = [Chat]()
+var aliases = [String: Int]()
+func alias(_ id: String) -> String {
+  if aliases[id] == nil { aliases[id] = aliases.count + 1 }
+  return tr("对话", "Chat") + " " + String(format: "%02d", aliases[id]!)
+}
+var masked: Bool { prefs.bool(forKey: "hideTitles") }
 func catalog() {
+  chats = []
+  let dbURL = home.appendingPathComponent(".codex/state_5.sqlite")
+  guard localInput(dbURL) != nil else { return }
+  let titleSQL = masked ? "NULL" : "substr(title,1,60)"
   var db: OpaquePointer?
   var stmt: OpaquePointer?
   defer {
@@ -107,15 +120,18 @@ func catalog() {
     sqlite3_close(db)
   }
   guard
-    sqlite3_open_v2(home.path + "/.codex/state_5.sqlite", &db, SQLITE_OPEN_READONLY, nil)
+    sqlite3_open_v2(
+      home.path + "/.codex/state_5.sqlite", &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, nil)
       == SQLITE_OK,
     sqlite3_prepare_v2(
       db,
-      "SELECT id,rollout_path,substr(title,1,60) FROM threads WHERE archived=0 AND source='vscode' ORDER BY updated_at DESC",
+      "SELECT id,rollout_path,\(titleSQL) FROM threads WHERE archived=0 AND source='vscode' ORDER BY updated_at DESC",
       -1, &stmt, nil) == SQLITE_OK
   else { return }
   var names = [String: String]()
-  if let data = try? Data(contentsOf: home.appendingPathComponent(".codex/session_index.jsonl")) {
+  if !masked, let handle = localInput(home.appendingPathComponent(".codex/session_index.jsonl")),
+    let data = try? handle.readToEnd()
+  {
     for row in data.split(separator: 10) {
       if let o = try? JSONSerialization.jsonObject(with: row) as? Dict, let id = o["id"] as? String,
         let name = o["thread_name"] as? String, !name.isEmpty
@@ -131,7 +147,11 @@ func catalog() {
   while sqlite3_step(stmt) == SQLITE_ROW {
     let id = field(0)
     let url = URL(fileURLWithPath: field(1))
-    guard url.path.hasPrefix(root.path + "/"), url.pathExtension == "jsonl" else { continue }
+    guard validSession(url, id: id, base: root) else { continue }
+    if masked {
+      result.append(Chat(id: id, name: alias(id), url: url))
+      continue
+    }
     let title = (names[id] ?? field(2)).components(separatedBy: .newlines).joined(separator: " ")
     result.append(
       Chat(id: id, name: title.isEmpty ? tr("未命名对话", "Untitled chat") : title, url: url))
@@ -210,7 +230,7 @@ if CommandLine.arguments.contains("--check") {
       shortName(t).size(withAttributes: [.font: NSFont.menuFont(ofSize: 0)]).width <= 203)
   }
   print("layout OK")
-  let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let tmp = testTemp.appendingPathComponent(UUID().uuidString)
   let id = UUID().uuidString
   let record =
     "2026-01-01T00:00:00.000Z received browser sidebar owner sync ownerRoutePath=/local/" + id
@@ -228,6 +248,7 @@ if CommandLine.arguments.contains("--check") {
   print("route OK")
   testActivity()
   try testReader()
+  try checkLocalFiles()
   exit(0)
 }
 let app = NSApplication.shared
@@ -309,10 +330,57 @@ class Ring: NSView {
   }
 
   let reader = Reader()
+  var summaryReader: Reader?
+  var detect: Bool { prefs.bool(forKey: "skillHints") }
+  var statsEnabled: Bool { prefs.bool(forKey: "usageStats") }
+  @objc func option(_ sender: NSMenuItem) {
+    guard let key = sender.representedObject as? String else { return }
+    prefs.set(!prefs.bool(forKey: key), forKey: key)
+    switch key {
+    case "hideTitles":
+      chats = []
+      label = ""
+      toolTip = nil
+      status?.button?.toolTip = nil
+      nextLoad = .distantPast
+      size = -1
+      needsDisplay = true
+      if !smoke { update() }
+    case "skillHints":
+      helpers = []
+      nextDiscovery = .distantPast
+      discover()
+      syncStatus()
+      needsDisplay = true
+    case "usageStats":
+      summaryReader?.cancel()
+      summaryReader = nil
+      days = [:]
+      loaded = false
+      scanning = false
+    default: break
+    }
+  }
+  func privacyMenu(_ menu: NSMenu) {
+    let choices = NSMenu()
+    menu.addItem(withTitle: tr("隐私与数据", "Privacy & Data"), action: nil, keyEquivalent: "").submenu =
+      choices
+    for (key, title, on) in [
+      ("hideTitles", tr("隐私模式 · 隐藏标题", "Privacy mode · Hide titles"), masked),
+      ("skillHints", tr("检测本地 Skill", "Detect local skills"), detect),
+      ("usageStats", tr("跨对话用量统计", "Cross-chat usage"), statsEnabled),
+    ] {
+      let item = choices.addItem(withTitle: title, action: #selector(option(_:)), keyEquivalent: "")
+      item.target = self
+      item.representedObject = key
+      item.state = on ? .on : .off
+    }
+  }
   var activity = Activity()
   var days = [Date: Int]()
   var scanning = false
   var loaded = false
+  var nextSummary = Date.distantPast
   var status: NSStatusItem?
   var warning: Int { prefs.object(forKey: "warning") as? Int ?? 75 }
   var danger: Int { prefs.object(forKey: "danger") as? Int ?? 90 }
@@ -330,13 +398,14 @@ class Ring: NSView {
   }
   var helpers = [String]()
   var nextDiscovery = Date.distantPast
-  var suggest: Bool { level >= 0 && (near || level >= 1) && !helpers.isEmpty }
+  var suggest: Bool { detect && level >= 0 && (near || level >= 1) && !helpers.isEmpty }
   func discover() {
-    guard !smoke, level >= 0, near || level >= 1, Date() >= nextDiscovery else { return }
+    guard detect, !smoke, level >= 0, near || level >= 1, Date() >= nextDiscovery else { return }
     nextDiscovery = Date().addingTimeInterval(120)
     DispatchQueue.global(qos: .utility).async {
       let names = installedCompressionSkills()
       DispatchQueue.main.async {
+        guard self.detect else { return }
         if self.helpers != names {
           self.helpers = names
           self.needsDisplay = true
@@ -346,7 +415,9 @@ class Ring: NSView {
     }
   }
   @objc func copySkill(_ item: NSMenuItem) {
-    guard let name = item.representedObject as? String, helpers.contains(name) else { return }
+    guard detect, let name = item.representedObject as? String, helpers.contains(name) else {
+      return
+    }
     let prompt =
       "$" + name + " "
       + tr(
@@ -475,33 +546,40 @@ class Ring: NSView {
       history.addItem(
         withTitle: date.formatted(date: .numeric, time: .standard), action: nil, keyEquivalent: "")
     }
-    let stats = NSMenu()
-    menu.addItem(
-      withTitle: tr("用量统计 · 本地对话", "Usage · Local chats"), action: nil, keyEquivalent: ""
-    ).submenu = stats
-    func fill(_ data: [Date: Int]) {
-      stats.removeAllItems()
-      let (day, week) = totals(data, now: Date())
-      for s in [
-        tr("今日  \(day.formatted()) tokens", "Today  \(day.formatted()) tokens"),
-        tr("本周  \(week.formatted()) tokens", "This week  \(week.formatted()) tokens"),
-        tr("周一起 · 含缓存输入", "From Monday · Includes cached input"),
-      ] {
-        stats.addItem(withTitle: s, action: nil, keyEquivalent: "")
+    privacyMenu(menu)
+    if statsEnabled && !smoke {
+      let stats = NSMenu()
+      menu.addItem(
+        withTitle: tr("用量统计 · 本地对话", "Usage · Local chats"), action: nil, keyEquivalent: ""
+      ).submenu = stats
+      func fill(_ data: [Date: Int]) {
+        stats.removeAllItems()
+        let (day, week) = totals(data, now: Date())
+        for s in [
+          tr("今日  \(day.formatted()) tokens", "Today  \(day.formatted()) tokens"),
+          tr("本周  \(week.formatted()) tokens", "This week  \(week.formatted()) tokens"),
+          tr("周一起 · 含缓存输入", "From Monday · Includes cached input"),
+        ] {
+          stats.addItem(withTitle: s, action: nil, keyEquivalent: "")
+        }
       }
-    }
-    if loaded {
-      fill(days)
-    } else {
-      stats.addItem(withTitle: tr("正在统计…", "Calculating…"), action: nil, keyEquivalent: "")
-    }
-    if !scanning {
-      scanning = true
-      reader.load(chats.map { $0.url }) { _, data in
-        self.scanning = false
-        self.days = data
-        self.loaded = true
-        fill(data)
+      if loaded {
+        fill(days)
+      } else {
+        stats.addItem(withTitle: tr("正在统计…", "Calculating…"), action: nil, keyEquivalent: "")
+      }
+      if !scanning && (!loaded || Date() >= nextSummary) {
+        scanning = true
+        let worker = summaryReader ?? Reader(totalsOnly: true)
+        summaryReader = worker
+        worker.load(chats.map { $0.url }) { _, data in
+          guard self.summaryReader === worker && self.statsEnabled else { return }
+          self.scanning = false
+          self.days = data
+          self.loaded = true
+          self.nextSummary = Date().addingTimeInterval(60)
+          fill(data)
+        }
       }
     }
     let settings = NSMenu()
@@ -560,7 +638,7 @@ class Ring: NSView {
       activity = Activity()
       pct = -1
       label = tr("等待本地对话", "Waiting for a local chat")
-      note = tr("右键按标题选择", "Right-click to select a chat")
+      note = tr("右键选择对话", "Right-click to select a chat")
       size = -1
       toolTip = nil
       needsDisplay = true
@@ -708,7 +786,7 @@ class Ring: NSView {
       item.target = self
       item.representedObject = c.id
       item.state = c.id == (pin ?? route) ? .on : .off
-      item.toolTip = c.name + "\n" + stamp
+      item.toolTip = masked ? nil : c.name + "\n" + stamp
     }
     menu.addItem(.separator())
     menu.addItem(
@@ -780,14 +858,37 @@ if smoke {
   precondition(compressionName("---\nname: context-compact\n---") == "context-compact")
   precondition(compressionName("---\nname: file-compress\n---") == nil)
   precondition(compressionName("---\nname: context-compact;bad\n---") == nil)
+  precondition(!masked && !ring.statsEnabled && !ring.detect)
+  chats = [Chat(id: UUID().uuidString, name: "示例标题", url: root)]
+  let normal = ring.makeMenu()
+  precondition(normal.item(withTitle: "示例标题")?.toolTip?.hasPrefix("示例标题") == true)
+  let privacy = normal.item(withTitle: "隐私与数据")!.submenu!
+  ring.option(privacy.items[0])
+  precondition(masked && chats.isEmpty && ring.toolTip == nil)
+  let privateID = UUID().uuidString
+  let safeName = alias(privateID)
+  chats = [Chat(id: privateID, name: safeName, url: root)]
+  let maskedMenu = ring.makeMenu()
+  precondition(
+    maskedMenu.item(withTitle: safeName)?.toolTip == nil
+      && maskedMenu.item(withTitle: safeName) != nil)
+  precondition(maskedMenu.item(withTitle: "用量统计 · 本地对话") == nil)
+  ring.option(privacy.items[0])
+  precondition(!masked)
+  ring.option(privacy.items[2])
+  precondition(ring.statsEnabled)
+  ring.option(privacy.items[2])
+  precondition(!ring.statsEnabled && ring.days.isEmpty)
+  ring.option(privacy.items[1])
   ring.helpers = ["context-compact"]
   precondition(
     ring.suggest && ring.badge.hasSuffix("✦")
       && ring.makeMenu().item(withTitle: "✦ 提前压缩 · 复制指令") != nil)
   ring.activity.growth = []
   precondition(!ring.suggest)
-  ring.helpers = []
-  print("skill hints OK")
+  ring.option(privacy.items[1])
+  precondition(!ring.detect && ring.helpers.isEmpty)
+  print("privacy options and skill hints OK")
   for (fraction, level) in [(0.7499, 0), (0.75, 1), (0.8999, 1), (0.9, 2)] {
     ring.pct = fraction
     precondition(ring.level == level && ring.progressIcon().isTemplate == (level == 0))

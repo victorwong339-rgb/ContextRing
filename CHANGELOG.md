@@ -1,3 +1,9 @@
+# 0.4.0
+
+- Keep real titles by default and offer an optional screen-sharing mode with temporary aliases.
+- Make local skill detection and cross-chat totals opt-in. Limit summary refresh to once per minute.
+- Validate session paths and reject linked inputs. Add privacy and private reporting guidance.
+
 # 0.3.3
 
 - Offer a local compaction skill prompt under context pressure when a matching manifest is present. Copy only on selection and leave sending to the user.
