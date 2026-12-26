@@ -1,3 +1,7 @@
+# 0.3.2
+
+- Draw the translucent rounded panel directly on a transparent window to remove bright corner wedges. Test all four corners in both sizes and appearances.
+
 # 0.3.1
 
 - Use a native progress ring in the menu bar and a translucent floating panel.

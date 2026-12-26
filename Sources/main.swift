@@ -261,7 +261,11 @@ class Ring: NSView {
     let y = (prefs.object(forKey: "ry") as? Double) ?? 0
     let p = safe(NSPoint(x: r.minX + x * r.width, y: r.minY + y * r.height), frame, w)
     let target = NSRect(origin: p, size: NSSize(width: w, height: 56))
-    if meterPanel.frame != target { meterPanel.setFrame(target, display: true) }
+    if meterPanel.frame != target {
+      let resized = meterPanel.frame.size != target.size
+      meterPanel.setFrame(target, display: true)
+      if resized { meterPanel.invalidateShadow() }
+    }
     needsDisplay = true
   }
   override func mouseDown(with e: NSEvent) {
@@ -569,9 +573,16 @@ class Ring: NSView {
     }
   }
   override func draw(_ dirtyRect: NSRect) {
-    let frame = bounds.insetBy(dx: 0.5, dy: 0.5)
-    NSColor.separatorColor.setStroke()
-    NSBezierPath(roundedRect: frame, xRadius: 16, yRadius: 16).stroke()
+    // Draw directly into the transparent panel so the window shadow follows
+    // the same alpha silhouette as the visible background in both appearances.
+    dirtyRect.fill(using: .clear)
+    let shape = NSBezierPath(
+      roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 16.5, yRadius: 16.5)
+    NSColor.windowBackgroundColor.withAlphaComponent(0.96).setFill()
+    shape.fill()
+    NSColor.separatorColor.withAlphaComponent(0.20).setStroke()
+    shape.stroke()
+    shape.addClip()
     func arc(_ v: Double, _ color: NSColor) {
       let path = NSBezierPath()
       path.appendArc(
@@ -674,17 +685,7 @@ class Ring: NSView {
   }
 }
 let ring = Ring(frame: meterPanel.contentView!.bounds)
-let glass = NSVisualEffectView(frame: ring.bounds)
-glass.material = .hudWindow
-glass.blendingMode = .behindWindow
-glass.state = .active
-glass.wantsLayer = true
-glass.layer?.cornerRadius = 17
-glass.layer?.cornerCurve = .continuous
-glass.layer?.masksToBounds = true
-ring.autoresizingMask = [.width, .height]
-glass.addSubview(ring)
-meterPanel.contentView = glass
+meterPanel.contentView = ring
 meterPanel.hasShadow = true
 meterPanel.isOpaque = false
 meterPanel.backgroundColor = .clear
@@ -694,6 +695,24 @@ meterPanel.isMovableByWindowBackground = false
 meterPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 if smoke {
   prefs.removePersistentDomain(forName: "ContextRing.Smoke")
+  for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+    for compact in [true, false] {
+      let testRing = Ring(frame: NSMakeRect(0, 0, compact ? 58 : 232, 56))
+      testRing.appearance = NSAppearance(named: appearance)
+      testRing.mini = compact
+      testRing.pct = 0.55
+      let bitmap = testRing.bitmapImageRepForCachingDisplay(in: testRing.bounds)!
+      testRing.cacheDisplay(in: testRing.bounds, to: bitmap)
+      for x in [1, bitmap.pixelsWide - 2] {
+        for y in [1, bitmap.pixelsHigh - 2] {
+          precondition(bitmap.colorAt(x: x, y: y)!.alphaComponent == 0)
+        }
+      }
+      precondition(
+        bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 2)!.alphaComponent > 0.9)
+    }
+  }
+  print("transparent corners OK")
   let menu = ring.makeMenu()
   precondition(menu.items.contains { $0.title == tr("切换到菜单栏", "Use menu bar") })
   let langs = menu.item(withTitle: "语言 / Language")!.submenu!

@@ -20,7 +20,7 @@ The app reads local routing events in ~/Library/Logs/com.openai.codex and the de
 
 Licensed under the [MIT License](LICENSE).
 
-## Version 0.3.1 menu guide
+## Version 0.3.2 menu guide
 
 Right-click the ring or click the menu bar percentage. Select **语言 / Language → English**, 简体中文 or System default. By default, Chinese is used for a Chinese system language and English otherwise. Your choice persists across launches. Chat titles are unchanged.
 
